@@ -7,17 +7,18 @@
 #include <iomanip>
 #include <iostream>
 
+MemoryManager memoryManager;
+
 std::string toString(AllocStatus s) {
     switch (s) {
         case AllocStatus::OK:                 return "OK";
-        case AllocStatus::QUEUED:             return "QUEUED (waiting for memory)";
-        case AllocStatus::NOT_ENOUGH_MEMORY:  return "NOT_ENOUGH_MEMORY";
-        case AllocStatus::TOO_MANY_PROCESSES: return "TOO_MANY_PROCESSES";
-        case AllocStatus::TOO_LARGE:          return "TOO_LARGE (bigger than physical memory)";
-        case AllocStatus::ALREADY_ALLOCATED:  return "ALREADY_ALLOCATED";
-        case AllocStatus::INVALID_SIZE:       return "INVALID_SIZE";
+        case AllocStatus::NOT_ENOUGH_MEMORY:  return "not enough free frames";
+        case AllocStatus::TOO_MANY_PROCESSES: return "too many processes in memory";
+        case AllocStatus::TOO_LARGE:          return "bigger than physical memory";
+        case AllocStatus::ALREADY_ALLOCATED:  return "process already has memory";
+        case AllocStatus::INVALID_SIZE:       return "empty program";
     }
-    return "UNKNOWN";
+    return "unknown";
 }
 
 MemoryManager::MemoryManager()
@@ -36,14 +37,9 @@ int MemoryManager::freeFrameCount() const {
     return count;
 }
 
-bool MemoryManager::hasMemory(int pid) const {
-    return pageTables.count(pid) > 0;
-}
-
-bool MemoryManager::isQueued(int pid) const {
-    for (const auto& w : waitQueue)
-        if (w.first == pid) return true;
-    return false;
+PageTable* MemoryManager::getPageTable(int pid) {
+    auto it = pageTables.find(pid);
+    return it == pageTables.end() ? nullptr : &it->second;
 }
 
 const PageTable* MemoryManager::getPageTable(int pid) const {
@@ -55,17 +51,16 @@ const PageTable* MemoryManager::getPageTable(int pid) const {
 // Allocation
 // ------------------------------------------------------------------
 AllocStatus MemoryManager::allocate(int pid, int sizeInBytes) {
-    if (sizeInBytes <= 0)                     return AllocStatus::INVALID_SIZE;
-    if (hasMemory(pid))                       return AllocStatus::ALREADY_ALLOCATED;
+    if (sizeInBytes <= 0) return AllocStatus::INVALID_SIZE;
+    if (hasMemory(pid))   return AllocStatus::ALREADY_ALLOCATED;
 
     int pages = pagesNeeded(sizeInBytes);
-    if (pages > NUM_FRAMES)                   return AllocStatus::TOO_LARGE;
-    if (residentProcessCount() >= MAX_PROCESSES)
-                                              return AllocStatus::TOO_MANY_PROCESSES;
-    if (pages > freeFrameCount())             return AllocStatus::NOT_ENOUGH_MEMORY;
+    if (pages > NUM_FRAMES)                          return AllocStatus::TOO_LARGE;
+    if (residentProcessCount() >= MAXIMUM_PROCESSES) return AllocStatus::TOO_MANY_PROCESSES;
+    if (pages > freeFrameCount())                    return AllocStatus::NOT_ENOUGH_MEMORY;
 
-    // Build the page table. Frames do NOT have to be contiguous -
-    // that is the whole point of paging (no external fragmentation).
+    // Frames do NOT have to be contiguous - that is the point of paging
+    // (no external fragmentation). Take the first free frames found.
     PageTable pt;
     pt.pid = pid;
     pt.processSize = sizeInBytes;
@@ -73,30 +68,19 @@ AllocStatus MemoryManager::allocate(int pid, int sizeInBytes) {
 
     int page = 0;
     for (int frame = 0; frame < NUM_FRAMES && page < pages; ++frame) {
-        if (frameTable[frame].ownerPid == FREE_FRAME) {
-            frameTable[frame].ownerPid   = pid;
-            frameTable[frame].pageNumber = page;
-            pt.entries[page].frameNumber = frame;
-            pt.entries[page].valid       = true;
-            // clear the frame so a new process never sees old data
-            std::fill(physicalMemory.begin() + frame * PAGE_SIZE,
-                      physicalMemory.begin() + (frame + 1) * PAGE_SIZE, 0);
-            ++page;
-        }
+        if (frameTable[frame].ownerPid != FREE_FRAME) continue;
+        frameTable[frame].ownerPid   = pid;
+        frameTable[frame].pageNumber = page;
+        pt.entries[page].frameNumber = frame;
+        pt.entries[page].valid       = true;
+        // Clear the frame so a new process never sees an old process's data.
+        std::fill(physicalMemory.begin() + frame * PAGE_SIZE,
+                  physicalMemory.begin() + (frame + 1) * PAGE_SIZE, 0);
+        ++page;
     }
 
-    pageTables[pid] = pt;
+    pageTables[pid] = std::move(pt);
     return AllocStatus::OK;
-}
-
-AllocStatus MemoryManager::allocateOrQueue(int pid, int sizeInBytes) {
-    AllocStatus s = allocate(pid, sizeInBytes);
-    if ((s == AllocStatus::NOT_ENOUGH_MEMORY || s == AllocStatus::TOO_MANY_PROCESSES)
-        && !isQueued(pid)) {
-        waitQueue.push_back({pid, sizeInBytes});
-        return AllocStatus::QUEUED;
-    }
-    return s;
 }
 
 // ------------------------------------------------------------------
@@ -107,27 +91,12 @@ bool MemoryManager::deallocate(int pid) {
     if (it == pageTables.end()) return false;
 
     for (const auto& entry : it->second.entries) {
-        if (entry.valid) {
-            int f = entry.frameNumber;
-            frameTable[f].ownerPid   = FREE_FRAME;
-            frameTable[f].pageNumber = -1;
-        }
+        if (!entry.valid) continue;
+        frameTable[entry.frameNumber].ownerPid   = FREE_FRAME;
+        frameTable[entry.frameNumber].pageNumber = -1;
     }
     pageTables.erase(it);
     return true;
-}
-
-std::vector<int> MemoryManager::admitWaitingProcesses() {
-    std::vector<int> admitted;
-    // Strict FIFO: stop at the first process that still doesn't fit,
-    // so a large process at the head isn't starved by smaller ones behind it.
-    while (!waitQueue.empty()) {
-        auto [pid, size] = waitQueue.front();
-        if (allocate(pid, size) != AllocStatus::OK) break;
-        waitQueue.pop_front();
-        admitted.push_back(pid);
-    }
-    return admitted;
 }
 
 // ------------------------------------------------------------------
@@ -135,13 +104,11 @@ std::vector<int> MemoryManager::admitWaitingProcesses() {
 // ------------------------------------------------------------------
 int MemoryManager::translate(int pid, int logicalAddress) const {
     const PageTable* pt = getPageTable(pid);
-    if (!pt || logicalAddress < 0) return -1;
+    if (!pt || logicalAddress < 0 || logicalAddress >= pt->processSize) return -1;
 
     int page   = logicalAddress / PAGE_SIZE;   // p
     int offset = logicalAddress % PAGE_SIZE;   // d
-
     if (page >= pt->numPages() || !pt->entries[page].valid) return -1;
-    if (logicalAddress >= pt->processSize) return -1;  // past the process's limit
 
     return pt->entries[page].frameNumber * PAGE_SIZE + offset;  // f*PAGE_SIZE + d
 }
@@ -230,16 +197,72 @@ void MemoryManager::printMemoryMap() const {
 
 void MemoryManager::printSummary() const {
     std::cout << "\n===== MEMORY SUMMARY =====\n"
-              << "Total memory        : " << MEMORY_SIZE << " bytes (" << NUM_FRAMES << " frames)\n"
-              << "Used / free frames  : " << usedFrameCount() << " / " << freeFrameCount() << "\n"
-              << "Resident processes  : " << residentProcessCount() << " / " << MAX_PROCESSES << "\n"
-              << "Waiting for memory  : " << waitingCount();
-    if (!waitQueue.empty()) {
-        std::cout << "  [";
-        for (size_t i = 0; i < waitQueue.size(); ++i)
-            std::cout << (i ? ", " : "") << "P" << waitQueue[i].first
-                      << "(" << waitQueue[i].second << "B)";
-        std::cout << "]";
+              << "Total memory          : " << MEMORY_SIZE << " bytes (" << NUM_FRAMES << " frames)\n"
+              << "Used / free frames    : " << usedFrameCount() << " / " << freeFrameCount() << "\n"
+              << "Resident processes    : " << residentProcessCount() << " / " << MAXIMUM_PROCESSES << "\n"
+              << "Internal fragmentation: " << internalFragmentation() << " bytes\n";
+}
+
+// ------------------------------------------------------------------
+// Interface used by the scheduler (declared in sos.h)
+// ------------------------------------------------------------------
+
+// The script is stored in memory as its lines joined by '\n'.
+// Its size decides how many pages the process needs.
+bool allocateMemory(ProcessControlBlock& process) {
+    int pid = process.processId;
+
+    std::string image;
+    std::vector<int> lineStart;
+    for (const auto& line : process.script) {
+        lineStart.push_back(static_cast<int>(image.size()));
+        image += line;
+        image += '\n';
     }
-    std::cout << "\nInternal fragmentation: " << internalFragmentation() << " bytes\n";
+
+    AllocStatus status = memoryManager.allocate(pid, static_cast<int>(image.size()));
+    if (status != AllocStatus::OK) {
+        std::cout << "[memory] P" << pid << " needs "
+                  << MemoryManager::pagesNeeded(static_cast<int>(image.size()))
+                  << " page(s), " << memoryManager.freeFrameCount()
+                  << " frame(s) free: " << toString(status) << "\n";
+        return false;
+    }
+
+    memoryManager.loadData(pid, image);   // cannot fail: the space was just allocated
+    PageTable* pt = memoryManager.getPageTable(pid);
+    pt->lineStart = std::move(lineStart);
+    process.pageTable = pt;
+
+    std::cout << "[memory] P" << pid << " got " << pt->numPages() << " page(s) in frame(s)";
+    for (const auto& e : pt->entries) std::cout << " " << e.frameNumber;
+    std::cout << " (" << memoryManager.freeFrameCount() << " free)\n";
+    return true;
+}
+
+void freeMemory(ProcessControlBlock& process) {
+    int pid = process.processId;
+    if (memoryManager.deallocate(pid))
+        std::cout << "[memory] P" << pid << " freed its frames ("
+                  << memoryManager.freeFrameCount() << " free)\n";
+    process.pageTable = nullptr;
+}
+
+bool fetchInstruction(const ProcessControlBlock& process, int lineNumber, std::string& out) {
+    const PageTable* pt = memoryManager.getPageTable(process.processId);
+    if (!pt || lineNumber < 0 || lineNumber >= static_cast<int>(pt->lineStart.size()))
+        return false;
+    int start = pt->lineStart[lineNumber];
+    int end = (lineNumber + 1 < static_cast<int>(pt->lineStart.size()))
+                  ? pt->lineStart[lineNumber + 1]
+                  : pt->processSize;
+    if (!memoryManager.readData(process.processId, start, end - start - 1, out))  // drop '\n'
+        return false;
+    return true;
+}
+
+void showMemory() {
+    memoryManager.printMemoryMap();
+    memoryManager.printFrameTable();
+    memoryManager.printSummary();
 }

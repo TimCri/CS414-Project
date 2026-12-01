@@ -5,58 +5,42 @@ Paging-based main-memory manager for the Simple Operating System, written in C++
 
 ## Files
 
-| File                  | Purpose                                                              |
-| --------------------- | -------------------------------------------------------------------- |
-| `MemoryManager.h`   | Constants, page table / frame table structs, `MemoryManager` class |
-| `MemoryManager.cpp` | Implementation                                                       |
-| `test_memory.cpp`   | Stand-alone tests + demo output (30 checks)                          |
+| File                | Purpose                                                                 |
+| ------------------- | ----------------------------------------------------------------------- |
+| `MemoryManager.h`   | Constants, page table / frame table structs, `MemoryManager` class      |
+| `MemoryManager.cpp` | Implementation, plus `allocateMemory()` / `freeMemory()` from `sos.h`   |
 
-Build and run the tests:
+Build the whole OS (once Person 3's file exists):
 
 ```
-g++ -std=c++17 -Wall MemoryManager.cpp test_memory.cpp -o test_memory
-./test_memory
+g++ -std=c++17 -Wall main.cpp Scheduler.cpp MemoryManager.cpp <person3>.cpp -o sos
 ```
 
-## Design decisions (for the demo / write-up)
+## How it connects to the scheduler (Person 1)
 
-1. **Paging, 64-byte pages, 64 frames (4 KB of "RAM").** Page size is the minimum the assignment allows and keeps the frame map small enough to print. Change `PAGE_SIZE` / `NUM_FRAMES` in the header to scale it up.
-2. **Physical memory is a real byte array.** Each process's script is copied into its own frames with `loadData()`, and the CPU reads it back through `translate()`. Address translation is part of every access instead of being skipped.
+The scheduler only calls the two functions declared in `sos.h`:
+
+| Call                                | When                                   | What memory does                                                                                     |
+| ----------------------------------- | -------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `allocateMemory(pcb)`               | `Scheduler::createProcess`             | Joins `pcb.script` lines with `\n`, allocates enough pages, copies the script into its frames, sets `pcb.pageTable`. Returns `false` if it doesn't fit. |
+| `freeMemory(pcb)`                   | `Scheduler::terminateProcess`          | Frees every frame of the process, deletes its page table, sets `pcb.pageTable = nullptr`.              |
+
+`pcb.pageTable` is a `void*` in `sos.h`. It points to the process's `PageTable` (cast with `static_cast<PageTable*>` if needed).
+
+Extra helpers:
+
+* `fetchInstruction(pcb, lineNumber, out)` lets Person 3's interpreter read a script line **from main memory, through the page table**, instead of from `pcb.script`. Returns `false` if the line doesn't exist.
+* `showMemory()` prints the memory map, frame table and summary. It is option **5** in the `main.cpp` menu.
+
+## Design decisions
+
+1. **Paging, 64-byte pages, 64 frames (4 KB of "RAM").** 64 bytes is the minimum page size the assignment allows, and 64 frames keep the frame map small enough to print. Change `PAGE_SIZE` / `NUM_FRAMES` in the header to scale it up.
+2. **Physical memory is a real byte array.** Each script is copied into the process's frames, and every read goes through `translate()`.
 3. **Per-process page table + system-wide frame table**, as in Silberschatz §9.3. Every page-table entry has a frame number and a valid bit. The frame table records which pid and page own each frame.
-4. **Address translation:** `page = addr / PAGE_SIZE`, `offset = addr % PAGE_SIZE`, `physical = frame * PAGE_SIZE + offset`. An address is rejected (returns `-1`) if it is negative, past the process's size or on an invalid page. That is the memory protection.
-5. **Frames don't have to be contiguous.** Allocation takes the first free frames it finds, wherever they are, so there's no external fragmentation. The only waste is internal fragmentation in each process's last page, which `printSummary()` reports.
+4. **Address translation:** `page = addr / PAGE_SIZE`, `offset = addr % PAGE_SIZE`, `physical = frame * PAGE_SIZE + offset`. An address that is negative or past the process's size is rejected (returns `-1`). This is the memory protection.
+5. **Frames don't have to be contiguous.** Allocation takes the first free frames anywhere in memory, so there is no external fragmentation. The only waste is internal fragmentation in each process's last page, which `printSummary()` reports.
 6. **Frames are zeroed on allocation**, so a new process can't read data left behind by a finished one.
-7. **Not enough memory → memory-wait queue.** `allocateOrQueue()` puts the process on a FIFO wait queue when there aren't enough free frames or 10 processes are already resident. After any `deallocate()`, call `admitWaitingProcesses()`. It admits waiting processes in order and stops at the first one that still doesn't fit, so a large process can't be starved by small ones behind it.
-8. **The 10-process limit** (`MAX_PROCESSES`) is enforced here. "In memory" means the process holds frames, whether it is running, in the Ready Queue or in the Disk Queue.
-9. **No virtual memory or swapping** (not required). A process is either fully loaded or waiting.
-
-## How teammates use it
-
-```cpp
-MemoryManager mm;
-
-// Creating a process (Person 1 / process manager)
-AllocStatus s = mm.allocateOrQueue(pid, scriptText.size());
-if (s == AllocStatus::OK) {
-    mm.loadData(pid, scriptText);          // put the program in memory
-    pcb.pageTable = mm.getPageTable(pid);  // PCB holds a pointer to its page table
-    readyQueue.push(pcb);                  // goes to Round Robin
-} else if (s == AllocStatus::QUEUED) {
-    // process waits for memory; not in Ready Queue yet
-}
-
-// CPU fetching an instruction (scheduler / CPU)
-std::string line;
-mm.readData(pid, pcb.programCounter, length, line);
-
-// Process terminates
-mm.deallocate(pid);
-for (int newPid : mm.admitWaitingProcesses()) {
-    // load its script and push its PCB to the Ready Queue
-}
-
-// Debug / demo display
-mm.printMemoryMap();  mm.printPageTable(pid);  mm.printFrameTable();  mm.printSummary();
-```
-
-Note: processes in the **Disk Queue (blocked on I/O) keep their memory**. Only termination frees frames.
+7. **Not enough memory → the process is refused.** If there aren't enough free frames (or `MAXIMUM_PROCESSES` are already resident), `allocateMemory` prints why and returns `false`. The scheduler then refuses to create the process, and no PID or table slot is used up. The user can create it again after another process finishes.
+8. **The 10-process limit** uses `MAXIMUM_PROCESSES` from `sos.h`, the same constant the scheduler uses. "In memory" means running, in the Ready Queue, or in the Disk Queue.
+9. **Blocked processes keep their memory.** Only termination frees frames.
+10. **No virtual memory or swapping** (not required). A process is either fully loaded or not created.
