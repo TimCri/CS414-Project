@@ -1,0 +1,5 @@
+# process with registers
+SET R0 5
+ADD R0 3
+PRINT R0
+END
